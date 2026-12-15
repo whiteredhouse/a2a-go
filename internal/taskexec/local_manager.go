@@ -19,7 +19,6 @@ import (
 	"errors"
 	"fmt"
 	"runtime/debug"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -511,7 +510,7 @@ func (m *localManager) handleCancelWithConcurrentRun(ctx context.Context, cancel
 
 	result, err := run.result.wait(ctx)
 	if task, ok := result.(*a2a.Task); err == nil && ok && task.Status.State == a2a.TaskStateInputRequired {
-		if events := writer.written(); len(events) > 0 {
+		if events := writer.unread(); len(events) > 0 {
 			log.Debug(ctx, "execution stopped for input before reading the cancelation, applying its events")
 			result, err = m.processUnreadCancelEvents(ctx, cancel.req, events)
 		}
@@ -526,18 +525,25 @@ func (m *localManager) handleCancelWithConcurrentRun(ctx context.Context, cancel
 	cancel.result.setValue(result)
 }
 
-// cancelRecorder writes a canceler's events to the pipe of a concurrent execution and keeps them.
-// The execution can stop in input-required, which its processor stores before the execution
-// unregisters, and so before it reads the events. A write after the execution closed its pipe
-// succeeds in that case, so that the canceler goes on: the events are applied after the execution.
+// cancelRecorder writes a canceler's events to the pipe of a concurrent execution and keeps the
+// ones the execution has not read. The execution can stop in input-required, which its processor
+// stores before the execution unregisters, and so before it reads all of them. A write after the
+// execution closed its pipe succeeds in that case, so that the canceler goes on: the unread events
+// are applied after the execution.
 type cancelRecorder struct {
 	run    *localExecution
 	mu     sync.Mutex
-	events []a2a.Event
+	events []recordedCancelEvent
+}
+
+type recordedCancelEvent struct {
+	event a2a.Event
+	// read is closed once the execution read the event, nil if it never can.
+	read <-chan struct{}
 }
 
 func (w *cancelRecorder) Write(ctx context.Context, event a2a.Event) error {
-	err := w.run.pipe.Writer.Write(ctx, event)
+	read, err := w.run.pipe.WriteTracked(ctx, event)
 	if errors.Is(err, eventqueue.ErrQueueClosed) {
 		result, waitErr := w.run.result.wait(ctx)
 		if waitErr != nil {
@@ -546,28 +552,39 @@ func (w *cancelRecorder) Write(ctx context.Context, event a2a.Event) error {
 		if task, ok := result.(*a2a.Task); !ok || task.Status.State != a2a.TaskStateInputRequired {
 			return err
 		}
-		err = nil
+		read, err = nil, nil
 	}
 	if err != nil {
 		return err
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.events = append(w.events, event)
+	w.events = append(w.events, recordedCancelEvent{event: event, read: read})
 	return nil
 }
 
-func (w *cancelRecorder) written() []a2a.Event {
+// unread returns the events the execution did not read. Call it after the execution ended.
+func (w *cancelRecorder) unread() []a2a.Event {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return slices.Clone(w.events)
+	var events []a2a.Event
+	for _, e := range w.events {
+		if e.read != nil {
+			select {
+			case <-e.read:
+				continue
+			default:
+			}
+		}
+		events = append(events, e.event)
+	}
+	return events
 }
 
 // processUnreadCancelEvents applies the events a canceler wrote to a concurrent execution, which
-// ended in input-required without reading them: had it read the final one, it would have ended in
-// that state. The agent's Cancel is not called again. The processor works from the task as stored
-// after the execution. The cancelation stays registered meanwhile, so no execution or update can
-// start in between.
+// ended in input-required without reading them. The agent's Cancel is not called again. The
+// processor works from the task as stored after the execution. The cancelation stays registered
+// meanwhile, so no execution or update can start in between.
 func (m *localManager) processUnreadCancelEvents(ctx context.Context, req *a2a.CancelTaskRequest, events []a2a.Event) (a2a.SendMessageResult, error) {
 	_, processor, _, err := m.factory.CreateCanceler(ctx, req)
 	if err != nil {
