@@ -112,3 +112,44 @@ func TestLocalPipe_WriteBlocksWhenQueueFull(t *testing.T) {
 	}
 	<-completed
 }
+
+func TestLocalPipe_WriteTracked(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	pipe := NewLocal()
+	read, err := pipe.WriteTracked(ctx, &a2a.Message{ID: a2a.NewMessageID()}, nil)
+	if err != nil {
+		t.Fatalf("pipe.WriteTracked() error = %v, want nil", err)
+	}
+	select {
+	case <-read:
+		t.Fatal("pipe.WriteTracked() read channel closed before Read()")
+	default:
+	}
+	mustRead(t, pipe)
+	select {
+	case <-read:
+	default:
+		t.Fatal("pipe.WriteTracked() read channel open after Read()")
+	}
+
+	pipe.Close()
+	if _, err := pipe.WriteTracked(ctx, &a2a.Message{ID: a2a.NewMessageID()}, nil); !errors.Is(err, eventqueue.ErrQueueClosed) {
+		t.Fatalf("pipe.WriteTracked() error = %v, want %v", err, eventqueue.ErrQueueClosed)
+	}
+}
+
+func TestLocalPipe_WriteTrackedAfterConsumerDone(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	pipe := NewLocal(WithBufferSize(1))
+	consumerDone := make(chan struct{})
+	if _, err := pipe.WriteTracked(ctx, &a2a.Message{ID: a2a.NewMessageID()}, consumerDone); err != nil {
+		t.Fatalf("pipe.WriteTracked() error = %v, want nil", err)
+	}
+	close(consumerDone)
+	read, err := pipe.WriteTracked(ctx, &a2a.Message{ID: a2a.NewMessageID()}, consumerDone)
+	if err != nil || read != nil {
+		t.Fatalf("pipe.WriteTracked() on a full pipe = (%v, %v), want (nil, nil)", read, err)
+	}
+}

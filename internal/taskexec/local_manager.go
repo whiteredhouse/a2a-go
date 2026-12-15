@@ -87,6 +87,14 @@ type localExecution struct {
 	// exiting flag is set to true after we know the execution is about to finish.
 	// a fast client might attempt to send a follow-up before the execution gets unregistered.
 	exiting atomic.Bool
+
+	// consumerDone is closed once the execution stops reading its pipe.
+	consumerDone     chan struct{}
+	consumerDoneOnce sync.Once
+}
+
+func (e *localExecution) stopConsuming() {
+	e.consumerDoneOnce.Do(func() { close(e.consumerDone) })
 }
 
 var _ Manager = (*localManager)(nil)
@@ -136,6 +144,7 @@ func newLocalExecution(qm eventqueue.Manager, store taskstore.Store, tid a2a.Tas
 		store:        store,
 		pipe:         eventpipe.NewLocal(),
 		result:       newPromise(),
+		consumerDone: make(chan struct{}),
 	}
 }
 
@@ -368,6 +377,7 @@ func (m *localManager) cleanupExecution(ctx context.Context, execution *localExe
 // The returned value is set as Execution result.
 func (m *localManager) handleExecution(ctx context.Context, execution *localExecution, eventBroadcast eventqueue.Writer) {
 	defer m.cleanupExecution(ctx, execution)
+	defer execution.stopConsuming()
 
 	executor, processor, cleaner, err := m.factory.CreateExecutor(ctx, execution.tid, execution.req)
 	if err != nil {
@@ -391,7 +401,10 @@ func (m *localManager) handleExecution(ctx context.Context, execution *localExec
 	result, err := runProducerConsumer(
 		ctx,
 		func(ctx context.Context) error { return executor.Execute(ctx, producerWriter) },
-		handler.processEvents,
+		func(ctx context.Context) (a2a.SendMessageResult, error) {
+			defer execution.stopConsuming()
+			return handler.processEvents(ctx)
+		},
 		nil,
 		m.panicHandler,
 		tracker,
@@ -491,13 +504,11 @@ func (m *localManager) handleCancelWithConcurrentRun(ctx context.Context, cancel
 		return
 	}
 
-	// TODO(yarolegovich): better handling for concurrent Execute() and Cancel() calls.
-	// Currently we try to send a cancelation signal on the same queue which active execution uses for events.
-	// This means a cancelation will fail if the concurrent execution fails or resolves to a
-	// non-terminal state (eg. input-required) before receiving the cancelation signal.
-	// In this case our cancel will resolve to ErrTaskNotCancelable. It would probably be more
-	// correct to restart the cancelation as if there was no concurrent execution at the moment of Cancel call.
-	if err := m.cancelOnPipe(ctx, canceler, run.pipe.Writer); err != nil {
+	// The cancelation signal is sent on the same queue which the active execution uses for events.
+	// If the execution resolves to input-required before reading the signal, the canceler's events
+	// are applied to the task once the execution has unregistered, see processUnreadCancelEvents.
+	writer := &cancelRecorder{run: run}
+	if err := m.cancelOnPipe(ctx, canceler, writer); err != nil {
 		// The pipe is closed after the execution finishes. This happens when the agent ends the execution in
 		// response to the cancelation before the canceler writes its events, so we resolve to the execution result.
 		if !errors.Is(err, eventqueue.ErrQueueClosed) {
@@ -511,6 +522,12 @@ func (m *localManager) handleCancelWithConcurrentRun(ctx context.Context, cancel
 	log.Debug(ctx, "waiting for concurrent cancelation result")
 
 	result, err := run.result.wait(ctx)
+	if task, ok := result.(*a2a.Task); err == nil && ok && task.Status.State == a2a.TaskStateInputRequired {
+		if events := writer.unread(); len(events) > 0 {
+			log.Debug(ctx, "execution stopped for input before reading the cancelation, applying its events")
+			result, err = m.processUnreadCancelEvents(ctx, cancel.req, events)
+		}
+	}
 
 	cleaner.Cleanup(ctx, result, err)
 
@@ -519,6 +536,84 @@ func (m *localManager) handleCancelWithConcurrentRun(ctx context.Context, cancel
 		return
 	}
 	cancel.result.setValue(result)
+}
+
+// cancelRecorder writes a canceler's events to the pipe of a concurrent execution and keeps the
+// ones the execution has not read. The execution can stop in input-required, which its processor
+// stores before the execution unregisters, and so before it reads all of them. A write after the
+// execution stopped reading, or closed its pipe, succeeds in that case without waiting for room in
+// the pipe, so that the canceler goes on, even while the agent waits for it to end before it
+// returns: the unread events are applied after the execution.
+type cancelRecorder struct {
+	run    *localExecution
+	mu     sync.Mutex
+	events []recordedCancelEvent
+}
+
+type recordedCancelEvent struct {
+	event a2a.Event
+	// read is closed once the execution read the event, nil if it never can.
+	read <-chan struct{}
+}
+
+func (w *cancelRecorder) Write(ctx context.Context, event a2a.Event) error {
+	read, err := w.run.pipe.WriteTracked(ctx, event, w.run.consumerDone)
+	if errors.Is(err, eventqueue.ErrQueueClosed) {
+		result, waitErr := w.run.result.wait(ctx)
+		if waitErr != nil {
+			return waitErr
+		}
+		if task, ok := result.(*a2a.Task); !ok || task.Status.State != a2a.TaskStateInputRequired {
+			return err
+		}
+		read, err = nil, nil
+	}
+	if err != nil {
+		return err
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.events = append(w.events, recordedCancelEvent{event: event, read: read})
+	return nil
+}
+
+// unread returns the events the execution did not read. Call it after the execution ended.
+func (w *cancelRecorder) unread() []a2a.Event {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	var events []a2a.Event
+	for _, e := range w.events {
+		if e.read != nil {
+			select {
+			case <-e.read:
+				continue
+			default:
+			}
+		}
+		events = append(events, e.event)
+	}
+	return events
+}
+
+// processUnreadCancelEvents applies the events a canceler wrote to a concurrent execution, which
+// ended in input-required without reading them. The agent's Cancel is not called again. The
+// processor works from the task as stored after the execution. The cancelation stays registered
+// meanwhile, so no execution or update can start in between.
+func (m *localManager) processUnreadCancelEvents(ctx context.Context, req *a2a.CancelTaskRequest, events []a2a.Event) (a2a.SendMessageResult, error) {
+	_, processor, _, err := m.factory.CreateCanceler(ctx, req)
+	if err != nil {
+		return nil, fmt.Errorf("canceler setup failed: %w", err)
+	}
+	for _, event := range events {
+		result, err := processor.Process(ctx, event)
+		if err != nil {
+			return nil, fmt.Errorf("processor error: %w", err)
+		}
+		if result.ExecutionResult != nil {
+			return result.ExecutionResult, nil
+		}
+	}
+	return nil, fmt.Errorf("cancelation finished without a final result: %w", a2a.ErrInvalidAgentResponse)
 }
 
 func (m *localManager) destroyQueue(ctx context.Context, tid a2a.TaskID) {
