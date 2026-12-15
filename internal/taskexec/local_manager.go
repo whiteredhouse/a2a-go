@@ -87,6 +87,14 @@ type localExecution struct {
 	// exiting flag is set to true after we know the execution is about to finish.
 	// a fast client might attempt to send a follow-up before the execution gets unregistered.
 	exiting atomic.Bool
+
+	// consumerDone is closed once the execution stops reading its pipe.
+	consumerDone     chan struct{}
+	consumerDoneOnce sync.Once
+}
+
+func (e *localExecution) stopConsuming() {
+	e.consumerDoneOnce.Do(func() { close(e.consumerDone) })
 }
 
 var _ Manager = (*localManager)(nil)
@@ -136,6 +144,7 @@ func newLocalExecution(qm eventqueue.Manager, store taskstore.Store, tid a2a.Tas
 		store:        store,
 		pipe:         eventpipe.NewLocal(),
 		result:       newPromise(),
+		consumerDone: make(chan struct{}),
 	}
 }
 
@@ -368,6 +377,7 @@ func (m *localManager) cleanupExecution(ctx context.Context, execution *localExe
 // The returned value is set as Execution result.
 func (m *localManager) handleExecution(ctx context.Context, execution *localExecution, eventBroadcast eventqueue.Writer) {
 	defer m.cleanupExecution(ctx, execution)
+	defer execution.stopConsuming()
 
 	executor, processor, cleaner, err := m.factory.CreateExecutor(ctx, execution.tid, execution.req)
 	if err != nil {
@@ -391,7 +401,10 @@ func (m *localManager) handleExecution(ctx context.Context, execution *localExec
 	result, err := runProducerConsumer(
 		ctx,
 		func(ctx context.Context) error { return executor.Execute(ctx, producerWriter) },
-		handler.processEvents,
+		func(ctx context.Context) (a2a.SendMessageResult, error) {
+			defer execution.stopConsuming()
+			return handler.processEvents(ctx)
+		},
 		nil,
 		m.panicHandler,
 		tracker,
@@ -528,8 +541,9 @@ func (m *localManager) handleCancelWithConcurrentRun(ctx context.Context, cancel
 // cancelRecorder writes a canceler's events to the pipe of a concurrent execution and keeps the
 // ones the execution has not read. The execution can stop in input-required, which its processor
 // stores before the execution unregisters, and so before it reads all of them. A write after the
-// execution closed its pipe succeeds in that case, so that the canceler goes on: the unread events
-// are applied after the execution.
+// execution stopped reading, or closed its pipe, succeeds in that case without waiting for room in
+// the pipe, so that the canceler goes on, even while the agent waits for it to end before it
+// returns: the unread events are applied after the execution.
 type cancelRecorder struct {
 	run    *localExecution
 	mu     sync.Mutex
@@ -543,7 +557,7 @@ type recordedCancelEvent struct {
 }
 
 func (w *cancelRecorder) Write(ctx context.Context, event a2a.Event) error {
-	read, err := w.run.pipe.WriteTracked(ctx, event)
+	read, err := w.run.pipe.WriteTracked(ctx, event, w.run.consumerDone)
 	if errors.Is(err, eventqueue.ErrQueueClosed) {
 		result, waitErr := w.run.result.wait(ctx)
 		if waitErr != nil {

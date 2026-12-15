@@ -141,11 +141,22 @@ func (q *Local) Close() {
 }
 
 // WriteTracked enqueues an event like [Writer.Write]. The returned channel is
-// closed once a reader has read the event.
-func (q *Local) WriteTracked(ctx context.Context, event a2a.Event) (<-chan struct{}, error) {
-	read := make(chan struct{})
-	if err := q.writer.enqueue(ctx, pipeEvent{event: event, read: read}); err != nil {
-		return nil, err
+// closed once a reader has read the event. Once consumerDone is closed, the
+// write does not wait for room in the pipe: it returns a nil channel, and the
+// event is not enqueued.
+func (q *Local) WriteTracked(ctx context.Context, event a2a.Event, consumerDone <-chan struct{}) (<-chan struct{}, error) {
+	if q.writer.closed.Load() {
+		return nil, eventqueue.ErrQueueClosed
 	}
-	return read, nil
+	read := make(chan struct{})
+	select {
+	case q.writer.events <- pipeEvent{event: event, read: read}:
+		return read, nil
+	case <-consumerDone:
+		return nil, nil
+	case <-q.writer.closeChan:
+		return nil, eventqueue.ErrQueueClosed
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
