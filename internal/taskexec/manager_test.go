@@ -706,17 +706,15 @@ func TestManager_ConcurrentExecutionFinishesBeforeCancel(t *testing.T) {
 	}
 }
 
-func TestManager_ConcurrentExecutionInterruptedBeforeCancel(t *testing.T) {
+func TestManager_ConcurrentExecutionStoppedForInputBeforeCancel(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name           string
-		executionState a2a.TaskState
-		cancelErr      error
+		name            string
+		afterPipeClosed bool
 	}{
-		{name: "input required", executionState: a2a.TaskStateInputRequired},
-		{name: "input required and closed the pipe", executionState: a2a.TaskStateInputRequired, cancelErr: eventqueue.ErrQueueClosed},
-		{name: "auth required", executionState: a2a.TaskStateAuthRequired},
+		{name: "canceler writes to the open pipe"},
+		{name: "canceler writes after the execution closed the pipe", afterPipeClosed: true},
 	}
 
 	for _, tc := range tests {
@@ -726,10 +724,9 @@ func TestManager_ConcurrentExecutionInterruptedBeforeCancel(t *testing.T) {
 
 			executor := newExecutor()
 			executor.nextEventTerminal = true
-			concurrent, restarted := newCanceler(), newCanceler()
+			concurrent, fresh := newCanceler(), newCanceler()
 			concurrent.block = make(chan struct{})
-			concurrent.cancelErr = tc.cancelErr
-			restarted.nextEventTerminal = true
+			fresh.nextEventTerminal = true
 			var cancelers atomic.Int32
 			manager := NewLocalManager(LocalManagerConfig{
 				Factory: &testFactory{
@@ -740,17 +737,18 @@ func TestManager_ConcurrentExecutionInterruptedBeforeCancel(t *testing.T) {
 						if cancelers.Add(1) == 1 {
 							return concurrent, concurrent, concurrent, nil
 						}
-						return restarted, restarted, restarted, nil
+						return fresh, fresh, fresh, nil
 					},
 				},
 				TaskStore: testutil.NewTestTaskStore(),
-			})
+			}).(*localManager)
 			subscription, err := manager.Execute(ctx, &a2a.SendMessageRequest{Message: a2a.NewMessage(a2a.MessageRoleUser)})
 			_, _ = consumeEvents(t, subscription)
 			if err != nil {
 				t.Fatalf("manager.Execute() error = %v, want nil", err)
 			}
 			<-executor.executeCalled
+			tid := subscription.TaskID()
 
 			type cancelResult struct {
 				task *a2a.Task
@@ -758,22 +756,35 @@ func TestManager_ConcurrentExecutionInterruptedBeforeCancel(t *testing.T) {
 			}
 			cancelResultChan := make(chan cancelResult, 1)
 			go func() {
-				task, err := manager.Cancel(ctx, &a2a.CancelTaskRequest{ID: subscription.TaskID()})
+				task, err := manager.Cancel(ctx, &a2a.CancelTaskRequest{ID: tid})
 				cancelResultChan <- cancelResult{task: task, err: err}
 			}()
 			<-concurrent.cancelCalled
 
-			executor.mustWrite(t, &a2a.Task{ID: subscription.TaskID(), Status: a2a.TaskStatus{State: tc.executionState}})
-			want := &a2a.Task{ID: subscription.TaskID(), Status: a2a.TaskStatus{State: a2a.TaskStateCanceled}}
-			restarted.emitTask = want
+			want := &a2a.Task{ID: tid, Status: a2a.TaskStatus{State: a2a.TaskStateCanceled}}
+			concurrent.emitTask = want
+			executor.mustWrite(t, &a2a.Task{ID: tid, Status: a2a.TaskStatus{State: a2a.TaskStateInputRequired}})
+			if tc.afterPipeClosed {
+				for executing := true; executing; {
+					manager.mu.Lock()
+					_, executing = manager.executions[tid]
+					manager.mu.Unlock()
+					time.Sleep(time.Millisecond)
+				}
+			}
 			close(concurrent.block)
 
 			got := <-cancelResultChan
 			if got.err != nil || got.task != want {
 				t.Fatalf("manager.Cancel() = (%v, %v), want %v", got.task, got.err, want)
 			}
-			if n := cancelers.Load(); n != 2 {
-				t.Fatalf("factory.CreateCanceler() called %d times, want 2", n)
+			select {
+			case <-fresh.cancelCalled:
+				t.Fatal("canceler.Cancel() called again, want the first call's events applied")
+			default:
+			}
+			if n := fresh.callCount.Load(); n != 1 {
+				t.Fatalf("fresh processor.Process() called %d times, want 1", n)
 			}
 		})
 	}
