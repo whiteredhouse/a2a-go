@@ -178,7 +178,7 @@ There are three distinct cancellation scenarios, all handled by `localManager.Ca
 4. Waits for the execution's promise to resolve: `run.result.wait(ctx)`.
 5. Copies the execution result to the cancelation result.
 
-The cancelation result is the same as the execution result. If the execution was already completing with a different state, the cancellation might not take effect (see the TODO comment in `handleCancelWithConcurrentRun`).
+The cancelation result is the same as the execution result. If the execution was already completing with a terminal state, the cancelation fails with `ErrTaskNotCancelable`. If it stopped in an interrupted state (`INPUT_REQUIRED`, `AUTH_REQUIRED`) before its consumer read the cancel event, the task is still cancelable, so `handleCancelWithConcurrentRun` restarts the cancelation as in Scenario 1 (`cancelWithoutExecution`): the execution is gone by then, and the cancelation stays registered, so no new execution or update can start in between. The agent's `Cancel` is then called twice for the same request, and must tolerate that. A client hits this window when it cancels right after it sees the interrupted state, because the processor stores that state before the execution unregisters.
 
 `AgentExecutor.Cancel` implementations often stop the running work before yielding their `CANCELED` event (e.g. `a2aacp` cancels the ACP turn first). The agent can then end the execution with its own terminal event, and `cleanupExecution` closes the pipe before the canceler writes. The write fails with `eventqueue.ErrQueueClosed`, which `handleCancelWithConcurrentRun` treats as "the execution already finished" and resolves the cancelation to the execution result instead of failing. Any other canceler error fails the cancelation.
 

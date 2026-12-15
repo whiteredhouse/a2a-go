@@ -406,10 +406,7 @@ func (m *localManager) handleExecution(ctx context.Context, execution *localExec
 	execution.result.setValue(result)
 }
 
-// Uses an errogroup to start two goroutines.
-// Cancelation is started in on of them. Another is processing events until a result or error
-// is returned.
-// The returned value is set as Cancelation result.
+// Resolves the cancelation to the result of a cancelation without an active execution.
 func (m *localManager) handleCancel(ctx context.Context, cancel *cancelation) {
 	defer func() {
 		m.mu.Lock()
@@ -418,11 +415,22 @@ func (m *localManager) handleCancel(ctx context.Context, cancel *cancelation) {
 		m.mu.Unlock()
 	}()
 
-	canceler, processor, cleaner, err := m.factory.CreateCanceler(ctx, cancel.req)
+	result, err := m.cancelWithoutExecution(ctx, cancel.req)
+	if err != nil {
+		cancel.result.setError(err)
+		return
+	}
+	cancel.result.setValue(result)
+}
+
+// Uses an errogroup to start two goroutines.
+// Cancelation is started in on of them. Another is processing events until a result or error
+// is returned.
+func (m *localManager) cancelWithoutExecution(ctx context.Context, req *a2a.CancelTaskRequest) (a2a.SendMessageResult, error) {
+	canceler, processor, cleaner, err := m.factory.CreateCanceler(ctx, req)
 	if err != nil {
 		log.Error(ctx, "canceler setup failed", err)
-		cancel.result.setError(fmt.Errorf("canceler setup failed: %w", err))
-		return
+		return nil, fmt.Errorf("canceler setup failed: %w", err)
 	}
 
 	pipe := eventpipe.NewLocal()
@@ -445,12 +453,7 @@ func (m *localManager) handleCancel(ctx context.Context, cancel *cancelation) {
 	)
 
 	cleaner.Cleanup(ctx, result, err)
-
-	if err != nil {
-		cancel.result.setError(err)
-		return
-	}
-	cancel.result.setValue(result)
+	return result, err
 }
 
 func (m *localManager) cancelOnPipe(ctx context.Context, canceler Canceler, pipe eventpipe.Writer) (err error) {
@@ -491,12 +494,9 @@ func (m *localManager) handleCancelWithConcurrentRun(ctx context.Context, cancel
 		return
 	}
 
-	// TODO(yarolegovich): better handling for concurrent Execute() and Cancel() calls.
-	// Currently we try to send a cancelation signal on the same queue which active execution uses for events.
-	// This means a cancelation will fail if the concurrent execution fails or resolves to a
-	// non-terminal state (eg. input-required) before receiving the cancelation signal.
-	// In this case our cancel will resolve to ErrTaskNotCancelable. It would probably be more
-	// correct to restart the cancelation as if there was no concurrent execution at the moment of Cancel call.
+	// The cancelation signal is sent on the same queue which the active execution uses for events.
+	// If the execution resolves to an interrupted state (eg. input-required) before receiving the
+	// signal, the cancelation is restarted as if there was no concurrent execution.
 	if err := m.cancelOnPipe(ctx, canceler, run.pipe.Writer); err != nil {
 		// The pipe is closed after the execution finishes. This happens when the agent ends the execution in
 		// response to the cancelation before the canceler writes its events, so we resolve to the execution result.
@@ -518,7 +518,23 @@ func (m *localManager) handleCancelWithConcurrentRun(ctx context.Context, cancel
 		cancel.result.setError(err)
 		return
 	}
+	// The execution can stop in an interrupted state, such as input-required, before its consumer
+	// reads the cancelation. The task can still be canceled and no execution holds it now: while
+	// the cancelation is registered, no new execution or update can start.
+	if task, ok := result.(*a2a.Task); ok && interrupted(task.Status.State) {
+		log.Debug(ctx, "execution was interrupted before the cancelation was processed, canceling again")
+		result, err = m.cancelWithoutExecution(ctx, cancel.req)
+		if err != nil {
+			cancel.result.setError(err)
+			return
+		}
+	}
 	cancel.result.setValue(result)
+}
+
+// interrupted reports whether an execution which ended in state can be resumed or canceled.
+func interrupted(state a2a.TaskState) bool {
+	return state == a2a.TaskStateInputRequired || state == a2a.TaskStateAuthRequired
 }
 
 func (m *localManager) destroyQueue(ctx context.Context, tid a2a.TaskID) {
